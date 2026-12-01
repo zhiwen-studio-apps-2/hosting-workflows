@@ -124,10 +124,10 @@ jobs:
           name: site
           path: ${{ runner.temp }}/site
       # From the release copy at this workflow's major tag. The release step fills in the organization.
-      - uses: zhiwen-studio-apps/hosting-workflows/.github/actions/prepare-site@v1
+      - uses: zhiwen-studio-apps-2/hosting-workflows/.github/actions/prepare-site@v1
         with:
           path: ${{ runner.temp }}/site
-      - uses: zhiwen-studio-apps/hosting-workflows/.github/actions/deploy-site@v1
+      - uses: zhiwen-studio-apps-2/hosting-workflows/.github/actions/deploy-site@v1
         with:
           source: ${{ runner.temp }}/site
           target: ${{ env.DEPLOY_TARGET }}
