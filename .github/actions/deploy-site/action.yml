@@ -1,0 +1,44 @@
+name: Deploy site
+description: Publishes a prepared site to the HERE Studio hosting bucket and refreshes the CDN. Every cloud-specific step of the pipeline lives here.
+
+inputs:
+  source:
+    description: Directory with the prepared site
+    required: true
+  target:
+    description: Prefix to publish under, preview/{sessionUuid} or live/{sessionUuid}
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check the deploy settings
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        # The CDN maps only a lowercase session UUID host to its folder, so anything else would never be served.
+        if [[ ! "$TARGET" =~ ^(preview|live)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+          echo "::error::Invalid target '$TARGET'. Check the APP_STUDIO_SESSION_UUID repository variable."
+          exit 1
+        fi
+        for name in APP_STUDIO_HOSTING_BUCKET APP_STUDIO_HOSTING_DISTRIBUTION_ID APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN APP_STUDIO_HOSTING_REGION; do
+          if [ -z "${!name}" ]; then
+            echo "::error::The $name repository variable is not set."
+            exit 1
+          fi
+        done
+    - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+      with:
+        role-to-assume: ${{ env.APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN }}
+        aws-region: ${{ env.APP_STUDIO_HOSTING_REGION }}
+    - name: Upload and invalidate
+      shell: bash
+      env:
+        SOURCE: ${{ inputs.source }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        # no-cache makes browsers revalidate. CloudFront keeps its own TTL until the invalidation below.
+        # The build controls the output, so a link in it must never be followed to a file outside it.
+        aws s3 sync "$SOURCE" "s3://$APP_STUDIO_HOSTING_BUCKET/$TARGET/" --delete --cache-control no-cache --no-follow-symlinks --no-progress
+        aws cloudfront create-invalidation --distribution-id "$APP_STUDIO_HOSTING_DISTRIBUTION_ID" --paths "/$TARGET/*" > /dev/null

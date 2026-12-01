@@ -1,0 +1,186 @@
+name: Deploy
+
+# Called by each app's .github/workflows/deploy.yml, which owns the triggers and the concurrency group.
+# A concurrency group here would match the caller's and deadlock the run.
+on:
+  workflow_call: {}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Runs the app's own toolchain, which the app may change at will. It must never hold credentials or
+  # secrets: the build inlines env vars into a public bundle, and its scripts could read anything the job has.
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      APP_BASE_URL: /
+    outputs:
+      lockfile: ${{ steps.lockfile.outputs.path }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: contract
+        name: Read the build contract
+        run: |
+          if ! jq -e '
+              (.install | type == "string" and length > 0)
+              and (.build | type == "string" and length > 0)
+              and (.output | type == "string" and length > 0)
+              and ((.setup // "") | type == "string")
+              and ((.lockfile // "") | type == "string")
+            ' template.json > /dev/null; then
+            echo "::error::template.json must declare install, build and output as non-empty strings, and setup and lockfile as strings when present."
+            exit 1
+          fi
+          if ! node_version="$(jq -er '.engines.node | strings | select(length > 0)' package.json)"; then
+            echo "::error::package.json must declare the Node version in engines.node."
+            exit 1
+          fi
+          output="$(jq -r .output template.json)"
+          lockfile="$(jq -r '.lockfile // ""' template.json)"
+          # Relative, with no hidden segment and no '..', so the lockfile job can never write .github/.
+          path_pattern='^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$'
+          # A known lockfile name, so it can never be a Studio-managed file such as public/connectors.js.
+          lockfile_pattern='^([A-Za-z0-9_-][A-Za-z0-9._-]*/)*(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb)$'
+          if [[ ! "$output" =~ $path_pattern ]]; then
+            echo "::error::template.json output '$output' must be a relative path with no hidden segments."
+            exit 1
+          fi
+          if [ -n "$lockfile" ] && { [[ ! "$lockfile" =~ $path_pattern ]] || [[ ! "$lockfile" =~ $lockfile_pattern ]]; }; then
+            echo "::error::template.json lockfile '$lockfile' must be a package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock, bun.lock or bun.lockb at a relative path with no hidden segments."
+            exit 1
+          fi
+          {
+            echo "node-version=$node_version"
+            echo "output=$output"
+            echo "lockfile=$lockfile"
+          } >> "$GITHUB_OUTPUT"
+      # setup-node would prefer volta.node or devEngines over engines.node, so the version is passed explicitly.
+      # No package manager cache: a build could poison it for later runs.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ steps.contract.outputs.node-version }}
+          package-manager-cache: false
+      - name: Set up
+        run: |
+          setup="$(jq -r '.setup // ""' template.json)"
+          if [ -n "$setup" ]; then
+            bash -e -c "$setup"
+          fi
+      - name: Install
+        run: bash -e -c "$(jq -r .install template.json)"
+      - name: Build
+        run: bash -e -c "$(jq -r .build template.json)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: ${{ steps.contract.outputs.output }}
+          if-no-files-found: error
+          retention-days: 1
+      - id: lockfile
+        name: Find a changed lockfile
+        env:
+          LOCKFILE: ${{ steps.contract.outputs.lockfile }}
+        run: |
+          if [ -n "$LOCKFILE" ] && [ -f "$LOCKFILE" ] && [ -n "$(git status --porcelain --untracked-files=all -- "$LOCKFILE")" ]; then
+            mkdir -p "$RUNNER_TEMP/lockfile"
+            cp "$LOCKFILE" "$RUNNER_TEMP/lockfile/content"
+            echo "path=$LOCKFILE" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.lockfile.outputs.path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lockfile
+          path: ${{ runner.temp }}/lockfile/content
+          if-no-files-found: error
+          retention-days: 1
+
+  # Holds the deploy role. It checks nothing out, runs no code from the app repository and uses no
+  # actions cache, so a compromised build can at worst ship a bad bundle for its own app.
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/studio/sessions/')
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'preview' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DEPLOY_TARGET: ${{ github.ref == 'refs/heads/main' && 'live' || 'preview' }}/${{ vars.APP_STUDIO_SESSION_UUID }}
+      APP_STUDIO_HOSTING_BUCKET: ${{ vars.APP_STUDIO_HOSTING_BUCKET }}
+      APP_STUDIO_HOSTING_DISTRIBUTION_ID: ${{ vars.APP_STUDIO_HOSTING_DISTRIBUTION_ID }}
+      APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN: ${{ vars.APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN }}
+      APP_STUDIO_HOSTING_REGION: ${{ vars.APP_STUDIO_HOSTING_REGION }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: ${{ runner.temp }}/site
+      # From the release copy at this workflow's major tag. The release step fills in the organization.
+      - uses: zhiwen-studio-apps/hosting-workflows/.github/actions/prepare-site@v1
+        with:
+          path: ${{ runner.temp }}/site
+      - uses: zhiwen-studio-apps/hosting-workflows/.github/actions/deploy-site@v1
+        with:
+          source: ${{ runner.temp }}/site
+          target: ${{ env.DEPLOY_TARGET }}
+
+  # Commits the lockfile the build changed. It writes that one file through the API and runs no
+  # repository code. Pushes made with the workflow token start no new run, so this can't loop.
+  lockfile:
+    needs: build
+    if: needs.build.outputs.lockfile != '' && startsWith(github.ref, 'refs/heads/studio/sessions/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lockfile
+          path: ${{ runner.temp }}/lockfile
+      - name: Commit the lockfile
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOCKFILE: ${{ needs.build.outputs.lockfile }}
+        run: |
+          # The path comes from the build job, which runs app code, so it is checked again here.
+          path_pattern='^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$'
+          lockfile_pattern='^([A-Za-z0-9_-][A-Za-z0-9._-]*/)*(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|bun\.lockb)$'
+          if [[ ! "$LOCKFILE" =~ $path_pattern ]] || [[ ! "$LOCKFILE" =~ $lockfile_pattern ]]; then
+            echo "::error::Invalid lockfile path ${LOCKFILE@Q}."
+            exit 1
+          fi
+          repo="repos/$GITHUB_REPOSITORY"
+          declared="$(gh api "$repo/contents/template.json?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' | jq -r '.lockfile // ""')"
+          if [ "$declared" != "$LOCKFILE" ]; then
+            echo "::error::The lockfile '$LOCKFILE' is not the one template.json declares."
+            exit 1
+          fi
+          base64 -w0 "$RUNNER_TEMP/lockfile/content" > "$RUNNER_TEMP/lockfile.b64"
+          blob="$(jq -n --rawfile content "$RUNNER_TEMP/lockfile.b64" '{content: $content, encoding: "base64"}' \
+            | gh api "$repo/git/blobs" --input - -q .sha)"
+          base_tree="$(gh api "$repo/git/commits/$GITHUB_SHA" -q .tree.sha)"
+          tree="$(jq -n --arg base "$base_tree" --arg path "$LOCKFILE" --arg blob "$blob" \
+            '{base_tree: $base, tree: [{path: $path, mode: "100644", type: "blob", sha: $blob}]}' \
+            | gh api "$repo/git/trees" --input - -q .sha)"
+          commit="$(jq -n --arg tree "$tree" --arg parent "$GITHUB_SHA" \
+            '{message: "Update the lockfile", tree: $tree, parents: [$parent]}' \
+            | gh api "$repo/git/commits" --input - -q .sha)"
+          # Not forced: if Studio committed meanwhile, that commit's run commits its own lockfile.
+          if ! result="$(jq -n --arg sha "$commit" '{sha: $sha, force: false}' \
+            | gh api -X PATCH "$repo/git/refs/heads/$GITHUB_REF_NAME" --input - 2>&1)"; then
+            if grep -qi 'not a fast forward' <<< "$result"; then
+              echo "::warning::The branch moved after this build, so its lockfile was not committed."
+              exit 0
+            fi
+            echo "$result"
+            exit 1
+          fi
+          echo "Committed $LOCKFILE as $commit."
