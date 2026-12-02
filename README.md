@@ -17,13 +17,12 @@ The caller owns the triggers (`push` to `main` and `studio/sessions/**`), the pe
 | Path | Purpose |
 | --- | --- |
 | `.github/workflows/deploy.yml` | The reusable workflow (`on: workflow_call`). Released. |
-| `.github/actions/prepare-site/` | Composite action. Checks the build output and adds the `connectors.js` tag. Cloud-agnostic. Released. |
 | `.github/actions/deploy-site/action.yml` | Composite action. Every cloud-specific step: AWS credentials, the S3 upload and the CloudFront invalidation. Released. |
 | `.github/workflows/ci.yml` | This repository's CI. Not released. |
 | `scripts/check-workflow.mjs` | The structural check CI runs on the released files. |
 | `scripts/release-copy.mjs` | Writes a release as it must appear in `hosting-workflows`. |
 | `scripts/e2e.mjs` | The end-to-end test against a test app. |
-| `test/` | `node --test` tests for `prepare-site`, the structural check and the release copy. |
+| `test/` | `node --test` tests for the structural check and the release copy. |
 
 ## The pipeline
 
@@ -32,7 +31,7 @@ The workflow sets `permissions: {}`, and each job asks only for what it needs. I
 | Job | Runs when | Permissions | Environment | What it does |
 | --- | --- | --- | --- | --- |
 | `build` | always | `contents: read` | none | Checks out the app with `persist-credentials: false`, sets up Node from `package.json` `engines.node`, runs `setup`, `install` and `build` from `template.json` with `APP_BASE_URL=/`, and uploads the `output` directory as the `site` artifact. If the lockfile named in `template.json` changed, it uploads it as the `lockfile` artifact. |
-| `deploy` | `main` and `studio/sessions/**` only | `contents: read`, `id-token: write` | `production` for `main`, `preview` for session branches | Downloads `site`, runs `prepare-site`, then `deploy-site` with target `live/{sessionUuid}` for `main` or `preview/{sessionUuid}` for a session branch. Any other ref deploys nothing. |
+| `deploy` | `main` and `studio/sessions/**` only | `contents: read`, `id-token: write` | `production` for `main`, `preview` for session branches | Downloads `site`, then runs `deploy-site` with target `live/{sessionUuid}` for `main` or `preview/{sessionUuid}` for a session branch. Any other ref deploys nothing. |
 | `lockfile` | session branches, when the build uploaded a lockfile | `contents: write` | none | Commits the one file through the Git Data API on top of the built commit (`github.sha`) and moves the branch without forcing. If the branch moved meanwhile, it logs a warning and succeeds: the newer commit's run commits its own lockfile. |
 
 Rules that keep the deploy role away from app code:
@@ -43,15 +42,7 @@ Rules that keep the deploy role away from app code:
 - The OIDC subject of the `deploy` job names the calling app repository and its environment, `repo:{org}@{orgId}/studio-*:environment:preview|production`, where `{orgId}` is the organization's numeric ID. That is what the deploy role trusts. The Studio apps organization must use an OIDC subject that includes the owner ID: with a subject that names the organization only, the deploy role can't be assumed.
 - Nothing calls back into Studio. Studio polls GitHub for the run of its commit.
 
-`prepare-site` fails with:
-
-- `The build output has no index.html at its root.`
-- `The build output has no connectors.js at its root. Keep public/connectors.js and a build that copies public/.`
-- `The build output contains a symbolic link or special file: "{path}"`
-
-In every `.html` file that doesn't already load `/connectors.js` (a `<script>` whose `src` resolves to `/connectors.js` on the same origin), it adds `<script src="/connectors.js"></script>` as the first element of `<head>`, once.
-
-`deploy-site` syncs the prepared output to `s3://{bucket}/{target}/` with `--delete`, gives every uploaded object `Cache-Control: no-cache`, and invalidates `/{target}/*`, the cache key after the CDN's host rewrite. CloudFront caches until the invalidation, and `no-cache` makes browsers revalidate, so a new build shows on the next load.
+`deploy-site` syncs the build output to `s3://{bucket}/{target}/` with `--delete`, gives every uploaded object `Cache-Control: no-cache`, and invalidates `/{target}/*`, the cache key after the CDN's host rewrite. CloudFront caches until the invalidation, and `no-cache` makes browsers revalidate, so a new build shows on the next load.
 
 ## Build contract for v1
 
@@ -67,8 +58,8 @@ This is what the `v1` workflow expects from an app repository. Changing it is a 
   The build job runs `setup`, `install` and `build` in that order, each with `bash -e -c`.
 - `package.json` declares the Node version in `engines.node`. Only `engines.node` is read: `volta` and `devEngines` are ignored.
 - The build config uses `APP_BASE_URL` as the asset base. HERE hosting sets it to `/`, because each app is at the root of its own origin.
-- The `output` directory has `index.html` and `connectors.js` at its root. The template's toolchain copies `public/` there.
-- The `output` directory holds only regular files and directories. A symbolic link or special file anywhere in it fails the deploy.
+- The `output` directory has `index.html` and `connectors.js` at its root, and every page loads `<script src="/connectors.js"></script>`. The template's toolchain copies `public/` there, and its `index.html` has the tag. The pipeline publishes the output as it is and checks neither.
+- Symbolic links in the `output` directory are not published: `deploy-site` syncs with `--no-follow-symlinks`.
 - Hidden files and directories in the `output` directory, for example `.well-known/`, are not published, because `upload-artifact` leaves them out of the `site` artifact.
 - The build gets no environment variable other than `APP_BASE_URL`, and no secrets. Anything the build reads ends up in a public bundle. Apps reach secrets at runtime through connectors.
 - `.github/` and `public/connectors.js` belong to HERE Studio, which replaces them when it saves the app.
@@ -99,16 +90,15 @@ The deploy role's trust names these environments, so the job must run in them.
 
 ## Organization reference in the released copy
 
-GitHub needs a literal owner in `uses:`, and an action can't be referenced relative to the reusable workflow that calls it: `uses: ./…` would resolve in the app's workspace, and the `deploy` job checks nothing out. So the `deploy` job names its actions with a placeholder owner:
+GitHub needs a literal owner in `uses:`, and an action can't be referenced relative to the reusable workflow that calls it: `uses: ./…` would resolve in the app's workspace, and the `deploy` job checks nothing out. So the `deploy` job names its action with a placeholder owner:
 
 ```yaml
-- uses: __APP_STUDIO_GITHUB_ORG__/hosting-workflows/.github/actions/prepare-site@v1
 - uses: __APP_STUDIO_GITHUB_ORG__/hosting-workflows/.github/actions/deploy-site@v1
 ```
 
 `scripts/release-copy.mjs` replaces `__APP_STUDIO_GITHUB_ORG__` with the Studio apps organization in the copy's `.github/` files when it writes the release copy. The copy's README is this file, unchanged. The placeholder is not a valid GitHub login (it has underscores), so a copy that skipped the rewrite fails to resolve its actions rather than running someone else's. Studio's caller template uses the same placeholder for the same organization.
 
-The actions are referenced at the workflow's major tag, so a workflow and its actions always come from the same release. The structural check enforces that both references use `@v{major}` from `package.json` `version`.
+The action is referenced at the workflow's major tag, so a workflow and its action always come from the same release. The structural check enforces that the reference uses `@v{major}` from `package.json` `version`.
 
 As a consequence, a release commit in `hosting-workflows` differs from the tagged commit here by that one substitution.
 
@@ -155,7 +145,7 @@ If the Studio apps organization restricts which actions may run, allow these, pi
 | `actions/download-artifact` | v8.0.2 | `9000827ccba6bdab643e8b6fd33ac0654aef8333` | `deploy`, `lockfile` |
 | `aws-actions/configure-aws-credentials` | v6.3.1 | `45666896f5d8e0f10ae255413f3a4cdd03bdc8f5` | `deploy-site` |
 
-The workflow also uses `jq`, `gh`, `git`, `node` and the `aws` CLI from the `ubuntu-latest` runner image. `prepare-site` runs on the image's Node and uses only Node built-ins.
+The workflow also uses `jq`, `gh`, `git` and the `aws` CLI from the `ubuntu-latest` runner image.
 
 ## AWS authentication
 
@@ -169,13 +159,13 @@ The alternative is `openfin/here-actions-aws-auth`, which other HERE workflows u
 
 - **lint:** `actionlint` 1.7.12 (checksum-verified download, with the runner's `shellcheck`) on every workflow.
 - **test:** `npm ci --ignore-scripts`, then `npm test` (`node --test test/*.test.mjs`) and `npm run check` (`scripts/check-workflow.mjs`), which checks that:
-  - every action is pinned to a full commit SHA, except the two `hosting-workflows` actions at the workflow's own major tag;
+  - every action is pinned to a full commit SHA, except `deploy-site` from `hosting-workflows` at the workflow's own major tag;
   - the build job reads `setup`, `install`, `build`, `output` and `lockfile` from `template.json` and the Node version from `engines.node`, and no released file names a build tool;
   - only `deploy` has `id-token: write`; `build` has only `contents: read`, no environment, no variables or secrets, `APP_BASE_URL=/` as its only env, `persist-credentials: false`, and no package manager cache;
   - by evaluating the routing expressions: `main` deploys `live/{uuid}` in `production`, a session branch deploys `preview/{uuid}` in `preview`, any other ref deploys nothing, and the lockfile job runs only on session branches whose build changed the lockfile;
-  - `deploy` has no checkout, toolchain, cache or script, and calls `prepare-site` and `deploy-site` from `hosting-workflows` at the same major tag;
+  - `deploy` has no checkout, toolchain, cache or script, and calls `deploy-site` from `hosting-workflows` at the same major tag;
   - both `build` and `lockfile` accept only the known lockfile names;
-  - no `run:` script, in the workflow or either action, contains an expression: every value comes through env;
+  - no `run:` script, in the workflow or `deploy-site`, contains an expression: every value comes through env;
   - AWS appears only in `deploy-site/action.yml`, which syncs with `--delete`, `no-cache` and `--no-follow-symlinks` and invalidates `/{target}/*`;
   - there is no concurrency, no input, no secret, no `APP_STUDIO_HOSTING_DOMAIN`, and no HTTP call.
 - **e2e:** runs this commit's workflow from a test app and checks that the test app's preview host serves it. See below.

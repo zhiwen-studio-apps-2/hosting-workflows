@@ -1,9 +1,9 @@
 name: Deploy site
-description: Publishes a prepared site to the HERE Studio hosting bucket and refreshes the CDN. Every cloud-specific step of the pipeline lives here.
+description: Publishes a built site to the HERE Studio hosting bucket and refreshes the CDN. Every cloud-specific step of the pipeline lives here.
 
 inputs:
   source:
-    description: Directory with the prepared site
+    description: Directory with the built site
     required: true
   target:
     description: Prefix to publish under, preview/{sessionUuid} or live/{sessionUuid}
