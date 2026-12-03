@@ -123,17 +123,8 @@ jobs:
         with:
           name: site
           path: ${{ runner.temp }}/site
-      # Local test only: the placeholder role means no AWS, so the built site is kept for studio-test-setup/local-hosting.
-      - if: startsWith(env.APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN, 'arn:aws:iam::000000000000:')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: hosted-site
-          path: ${{ runner.temp }}/site
-          if-no-files-found: error
-          retention-days: 1
       # From the release copy at this workflow's major tag. The release step fills in the organization.
-      - if: ${{ !startsWith(env.APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN, 'arn:aws:iam::000000000000:') }}
-        uses: zhiwen-studio-apps-2/hosting-workflows/.github/actions/deploy-site@v1
+      - uses: zhiwen-studio-apps-2/hosting-workflows/.github/actions/deploy-site@v1
         with:
           source: ${{ runner.temp }}/site
           target: ${{ env.DEPLOY_TARGET }}
