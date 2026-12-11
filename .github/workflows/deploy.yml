@@ -14,7 +14,9 @@ defaults:
 jobs:
   # Runs the app's own toolchain, which the app may change at will. It must never hold credentials or
   # secrets: the build inlines env vars into a public bundle, and its scripts could read anything the job has.
+  # Only pushes build; deploy and lockfile need it, so a dispatched run does neither.
   build:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -113,7 +115,7 @@ jobs:
       contents: read
       id-token: write
     env:
-      DEPLOY_TARGET: ${{ github.ref == 'refs/heads/main' && 'live' || 'preview' }}/${{ vars.APP_STUDIO_SESSION_UUID }}
+      DEPLOY_TARGET: ${{ github.ref == 'refs/heads/main' && 'live' || 'preview' }}/${{ vars.APP_STUDIO_SITE_ID }}
       APP_STUDIO_HOSTING_BUCKET: ${{ vars.APP_STUDIO_HOSTING_BUCKET }}
       APP_STUDIO_HOSTING_DISTRIBUTION_ID: ${{ vars.APP_STUDIO_HOSTING_DISTRIBUTION_ID }}
       APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN: ${{ vars.APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN }}
@@ -137,6 +139,28 @@ jobs:
         with:
           source: ${{ runner.temp }}/site
           target: ${{ env.DEPLOY_TARGET }}
+
+  # Removes the branch's site when Studio dispatches the workflow, just before it archives a deleted app.
+  # It holds the deploy role in the same environment as deploy, and runs nothing from the app repository.
+  remove:
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/studio/sessions/'))
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'preview' }}
+    permissions:
+      id-token: write
+    env:
+      DEPLOY_TARGET: ${{ github.ref == 'refs/heads/main' && 'live' || 'preview' }}/${{ vars.APP_STUDIO_SITE_ID }}
+      APP_STUDIO_HOSTING_BUCKET: ${{ vars.APP_STUDIO_HOSTING_BUCKET }}
+      APP_STUDIO_HOSTING_DISTRIBUTION_ID: ${{ vars.APP_STUDIO_HOSTING_DISTRIBUTION_ID }}
+      APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN: ${{ vars.APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN }}
+      APP_STUDIO_HOSTING_REGION: ${{ vars.APP_STUDIO_HOSTING_REGION }}
+    steps:
+      # Local test only: the placeholder role means no AWS, so there is nothing to remove. local-hosting.mjs stops serving an archived repository.
+      - if: ${{ !startsWith(env.APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN, 'arn:aws:iam::000000000000:') }}
+        uses: zhiwen-studio-apps-2/hosting-workflows/.github/actions/deploy-site@v1
+        with:
+          target: ${{ env.DEPLOY_TARGET }}
+          mode: remove
 
   # Commits the lockfile the build changed. It writes that one file through the API and runs no
   # repository code. Pushes made with the workflow token start no new run, so this can't loop.
